@@ -8,7 +8,7 @@ use cctk::sctk::reexports::calloop;
 use color_eyre::eyre::WrapErr;
 use cosmic::app::{Core, Settings, Task};
 use cosmic::cctk::wayland_protocols::xdg::shell::client::xdg_positioner::Gravity;
-use cosmic::cosmic_config::{self, ConfigSet};
+use cosmic::cosmic_config::{self, ConfigSet, CosmicConfigEntry};
 use cosmic::cosmic_theme::{self, CosmicPalette};
 use cosmic::desktop::fde::{DesktopEntry, get_languages_from_env};
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
@@ -31,6 +31,7 @@ use cosmic::surface::action::{LiveSettings, app_layer_shell};
 use cosmic::widget::{id_container, text};
 use cosmic::{Element, executor, surface, theme, widget};
 use cosmic_greeter_config::Config as CosmicGreeterConfig;
+use cosmic_greeter_daemon::{AccelConfig, AccelProfile, CosmicCompConfig, InputConfig};
 use cosmic_greeter_daemon::{UserData, UserFilter};
 use cosmic_randr_shell::{KdlParseWithError, List};
 use cosmic_settings_a11y_manager_subscription::{AccessibilityEvent, AccessibilityRequest};
@@ -384,6 +385,9 @@ pub enum Message {
     /// Non-fatal error message from PAM (`PAM_ERROR_MSG`), reported by greetd as an auth
     /// message of type `Error`. Unlike [`Message::Error`] the conversation stays alive.
     AuthError(String),
+    /// Non-fatal info message from PAM (`PAM_TEXT_INFO`), reported by greetd as an auth
+    /// message of type `Info`. Unlike [`Message::Error`], the conversation stays alive.
+    AuthInfo(String),
     ConfigUpdateUser,
     DialogCancel,
     DialogConfirm,
@@ -445,6 +449,7 @@ pub struct App {
 
     accessibility: Accessibility,
     authenticating: bool,
+    auth_infos: Vec<String>,
 }
 
 #[derive(Default)]
@@ -869,71 +874,58 @@ impl App {
                             .on_submit(Message::Username),
                         )
                     }
+
                     if let Some((prompt, secret, value_opt)) = &self.common.prompt_opt
                         && !self.entering_name
+                        && let Some(value) = value_opt
                     {
-                        match value_opt {
-                            Some(value) => {
-                                // Only show password input when not authenticating
-                                if !self.authenticating {
-                                    let text_input_id = self
-                                        .common
-                                        .surface_names
-                                        .get(&id)
-                                        .and_then(|id| self.common.text_input_ids.get(id))
-                                        .cloned()
-                                        .unwrap_or_else(|| cosmic::widget::Id::new("text_input"));
-                                    let mut text_input = widget::secure_input(
+                        // Only show password input when not authenticating
+                        if !self.authenticating {
+                            let text_input_id = self
+                                .common
+                                .surface_names
+                                .get(&id)
+                                .and_then(|id| self.common.text_input_ids.get(id))
+                                .cloned()
+                                .unwrap_or_else(|| cosmic::widget::Id::new("text_input"));
+                            let mut text_input = widget::secure_input(
+                                prompt.clone(),
+                                value.as_str(),
+                                Some(
+                                    common::Message::Prompt(
                                         prompt.clone(),
-                                        value.as_str(),
-                                        Some(
-                                            common::Message::Prompt(
-                                                prompt.clone(),
-                                                !*secret,
-                                                Some(value.clone()),
-                                            )
-                                            .into(),
-                                        ),
-                                        *secret,
+                                        !*secret,
+                                        Some(value.clone()),
                                     )
-                                    .id(text_input_id)
-                                    .on_input(|input| {
-                                        common::Message::Prompt(
-                                            prompt.clone(),
-                                            *secret,
-                                            Some(input),
-                                        )
-                                        .into()
-                                    })
-                                    .on_submit(|v| Message::Auth(Some(v)));
+                                    .into(),
+                                ),
+                                *secret,
+                            )
+                            .id(text_input_id)
+                            .on_input(|input| {
+                                common::Message::Prompt(prompt.clone(), *secret, Some(input)).into()
+                            })
+                            .on_submit(|v| Message::Auth(Some(v)));
 
-                                    if let Some(text_input_id) = self
-                                        .common
-                                        .surface_names
-                                        .get(&id)
-                                        .and_then(|id| self.common.text_input_ids.get(id))
-                                    {
-                                        text_input = text_input.id(text_input_id.clone());
-                                    }
-
-                                    if *secret {
-                                        text_input = text_input.password()
-                                    }
-
-                                    column = column.push(text_input);
-
-                                    if self.common.caps_lock {
-                                        column = column.push(widget::text(fl!("caps-lock")));
-                                    } else if self.common.error_opt.is_none() {
-                                        column = column.push(widget::text(""));
-                                    }
-                                }
+                            if let Some(text_input_id) = self
+                                .common
+                                .surface_names
+                                .get(&id)
+                                .and_then(|id| self.common.text_input_ids.get(id))
+                            {
+                                text_input = text_input.id(text_input_id.clone());
                             }
-                            None => {
-                                // `value_opt == None` is used for non-interactive auth messages
-                                // (e.g. PAM_TEXT_INFO via greetd). This is where fingerprint
-                                // prompts typically come through, so show the message to the user.
-                                column = column.push(widget::text(prompt));
+
+                            if *secret {
+                                text_input = text_input.password()
+                            }
+
+                            column = column.push(text_input);
+
+                            if self.common.caps_lock {
+                                column = column.push(widget::text(fl!("caps-lock")));
+                            } else if self.common.error_opt.is_none() {
+                                column = column.push(widget::text(""));
                             }
                         }
                     }
@@ -973,6 +965,16 @@ impl App {
             } else {
                 column = column.push(widget::text(""));
             }
+
+            // PAM info messages (`PAM_TEXT_INFO`), e.g. the pam_faillock lockout notice.
+            // Always pushed as a single widget so the number of children stays constant.
+            let mut infos = widget::column::with_capacity(self.auth_infos.len()).spacing(4.0);
+            if !self.entering_name {
+                for info in &self.auth_infos {
+                    infos = infos.push(widget::text(info).width(Length::Fill));
+                }
+            }
+            column = column.push(infos);
 
             id_container(
                 widget::container(column)
@@ -1079,6 +1081,53 @@ impl App {
         }
     }
 
+    fn with_explicit_defaults(mut config: InputConfig) -> InputConfig {
+        if config.acceleration.is_none() {
+            config.acceleration = Some(AccelConfig {
+                profile: Some(AccelProfile::Adaptive),
+                speed: 0.0,
+            });
+        }
+        if config.left_handed.is_none() {
+            config.left_handed = Some(false);
+        }
+        config
+    }
+
+    fn apply_input_settings(&self) {
+        let Some(user_data) = self
+            .selected_username
+            .data_idx
+            .and_then(|i| self.flags.user_datas.get(i))
+        else {
+            return;
+        };
+
+        let handler = match cosmic_config::Config::new(
+            "com.system76.CosmicComp",
+            CosmicCompConfig::VERSION,
+        ) {
+            Ok(handler) => handler,
+            Err(err) => {
+                tracing::error!("failed to open cosmic-comp config: {err}");
+                return;
+            }
+        };
+
+        let input_default = Self::with_explicit_defaults(user_data.input_default.clone());
+        let input_touchpad = Self::with_explicit_defaults(user_data.input_touchpad.clone());
+
+        if let Err(err) = handler.set("input_default", &input_default) {
+            tracing::error!("failed to set input_default: {err}");
+        }
+        if let Err(err) = handler.set("input_touchpad", &input_touchpad) {
+            tracing::error!("failed to set input_touchpad: {err}");
+        }
+        if let Err(err) = handler.set("keyboard_config", &user_data.keyboard_config) {
+            tracing::error!("failed to set keyboard_config: {err}");
+        }
+    }
+    
     fn update_user_data(&mut self) -> Task<Message> {
         let user_data = match self
             .selected_username
@@ -1092,6 +1141,7 @@ impl App {
         };
 
         self.common.update_user_data(user_data);
+        self.apply_input_settings();
 
         if let Some(builder) = &user_data.theme_builder_opt {
             self.theme_builder = builder.clone();
@@ -1214,6 +1264,7 @@ impl cosmic::Application for App {
             randr_list: None,
             surface_id_pairs: Vec::new(),
             authenticating: false,
+            auth_infos: Vec::new(),
         };
         (app, Task::batch(tasks))
     }
@@ -1228,15 +1279,6 @@ impl cosmic::Application for App {
                     self.authenticating = false;
                     self.common.prompt_opt = None;
                 }
-                // In greetd's IPC protocol, the greeter must acknowledge auth messages by
-                // sending PostAuthMessageResponse. For non-interactive "info" messages
-                // (fingerprint prompts typically come through here), the correct response
-                // is `None`. If we don't ACK, greetd will wait forever and the UI will
-                // appear "stuck" on the last info message.
-                if let common::Message::Prompt(_, _secret, None) = &common_message {
-                    self.send_request(Request::PostAuthMessageResponse { response: None });
-                }
-
                 return self.common.update(common_message);
             }
             Message::OutputEvent(output_event, output) => {
@@ -1393,6 +1435,7 @@ impl cosmic::Application for App {
             Message::Socket(socket_state) => {
                 self.socket_state = socket_state;
                 if let SocketState::Open = &self.socket_state {
+                    self.auth_infos.clear();
                     // When socket is opened, send create session
                     self.send_request(Request::CreateSession {
                         username: self.selected_username.username.clone(),
@@ -1422,6 +1465,7 @@ impl cosmic::Application for App {
                         .position(|d| d.name == username),
                     username,
                 };
+                self.apply_input_settings();
                 if focus_input {
                     return Task::batch([
                         self.common.dropdown_blur_rects(false),
@@ -1568,6 +1612,16 @@ impl cosmic::Application for App {
                     // non-interactive auth message rather than cancelling the session.
                     self.send_request(Request::PostAuthMessageResponse { response: None });
                 }
+            }
+            Message::AuthInfo(info) => {
+                // Repeated prompts (e.g. fingerprint retries) send the same text again.
+                if self.auth_infos.last() != Some(&info) {
+                    self.auth_infos.push(info);
+                }
+                // A previous "wrong password" error is misleading once PAM explains
+                // the situation itself (e.g. account locked).
+                self.common.error_opt = None;
+                self.send_request(Request::PostAuthMessageResponse { response: None });
             }
             Message::Login => {
                 self.common.prompt_opt = None;
