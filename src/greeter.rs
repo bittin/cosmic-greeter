@@ -532,8 +532,11 @@ impl App {
                 status_row = status_row.push(
                     iced::widget::row![
                         power_icon.clone(),
-                        widget::text(format!("{:.0}%", power_percent)),
+                        widget::text(format!("{:.0}%", power_percent))
+                            .line_height(iced::widget::text::LineHeight::Relative(1.0))
+                            .align_y(Alignment::Center),
                     ]
+                    .spacing(4.0)
                     .align_y(Alignment::Center),
                 );
             }
@@ -1125,6 +1128,11 @@ impl App {
         }
         if let Err(err) = handler.set("keyboard_config", &user_data.keyboard_config) {
             tracing::error!("failed to set keyboard_config: {err}");
+        }
+        if let Some(xkb_config) = &user_data.xkb_config_opt {
+            if let Err(err) = handler.set("xkb_config", xkb_config) {
+                tracing::error!("failed to set xkb_config: {err}");
+            }
         }
     }
     
